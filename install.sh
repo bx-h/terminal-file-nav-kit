@@ -4,7 +4,9 @@ set -euo pipefail
 KIT_NAME="terminal-file-nav-kit"
 START_MARKER="# >>> ${KIT_NAME} >>>"
 END_MARKER="# <<< ${KIT_NAME} <<<"
-FORMULAE=(yazi fzf bat fd ripgrep neovim)
+LUA_START_MARKER="-- >>> ${KIT_NAME} >>>"
+LUA_END_MARKER="-- <<< ${KIT_NAME} <<<"
+FORMULAE=(yazi fzf bat fd ripgrep neovim lazygit git-delta)
 
 log() {
   printf '[%s] %s\n' "$KIT_NAME" "$*"
@@ -84,22 +86,27 @@ install_formulae() {
   brew install "${missing[@]}"
 }
 
-write_zsh_block() {
-  local zshrc="${ZSHRC:-$HOME/.zshrc}"
-  local tmp base raw
+write_managed_block() {
+  local file="$1"
+  local start="$2"
+  local end="$3"
+  local tmp base raw block
 
-  mkdir -p "$(dirname "$zshrc")"
-  touch "$zshrc"
+  mkdir -p "$(dirname "$file")"
+  touch "$file"
 
   raw="$(mktemp)"
   base="$(mktemp)"
+  block="$(mktemp)"
   tmp="$(mktemp)"
 
-  awk -v start="$START_MARKER" -v end="$END_MARKER" '
+  cat > "$block"
+
+  awk -v start="$start" -v end="$end" '
     $0 == start { skip = 1; next }
     $0 == end { skip = 0; next }
     skip != 1 { print }
-  ' "$zshrc" > "$raw"
+  ' "$file" > "$raw"
 
   awk '
     { lines[NR] = $0 }
@@ -117,11 +124,30 @@ write_zsh_block() {
   {
     cat "$base"
     if [ -s "$base" ]; then
-      printf '\n\n%s\n' "$START_MARKER"
+      printf '\n\n%s\n' "$start"
     else
-      printf '%s\n' "$START_MARKER"
+      printf '%s\n' "$start"
     fi
-    cat <<'ZSH_BLOCK'
+    cat "$block"
+    printf '%s\n' "$end"
+  } > "$tmp"
+
+  if ! cmp -s "$tmp" "$file"; then
+    cp "$file" "${file}.bak.$(date +%Y%m%d%H%M%S)"
+    mv "$tmp" "$file"
+    log "Updated $file"
+  else
+    rm -f "$tmp"
+    log "$file is already up to date."
+  fi
+
+  rm -f "$raw" "$base" "$block"
+}
+
+write_zsh_block() {
+  local zshrc="${ZSHRC:-$HOME/.zshrc}"
+
+  write_managed_block "$zshrc" "$START_MARKER" "$END_MARKER" <<'ZSH_BLOCK'
 export FILE_NAV_EDITOR="${FILE_NAV_EDITOR:-nvim}"
 export EDITOR="${EDITOR:-$FILE_NAV_EDITOR}"
 
@@ -162,20 +188,27 @@ rgp() {
       --preview 'command bat --style=numbers --color=always --highlight-line {2} {1}' \
       --bind "enter:become($editor {1} +{2})"
 }
+
+diffnav() {
+  local root file editor
+  root="$(command git rev-parse --show-toplevel 2>/dev/null)" || {
+    print -u2 "diffnav: not inside a git repository"
+    return 1
+  }
+
+  file="$(
+    {
+      command git -C "$root" diff --name-only --relative
+      command git -C "$root" diff --cached --name-only --relative
+      command git -C "$root" ls-files --others --exclude-standard
+    } | command awk 'NF' | command sort -u | DIFFNAV_ROOT="$root" command fzf \
+      --preview 'bash -c '\''cd "$DIFFNAV_ROOT" || exit; file="$1"; if git ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then { git diff --color=always -- "$file"; git diff --cached --color=always -- "$file"; } else git -c color.ui=always diff --no-index -- /dev/null "$file"; fi | delta --dark --paging=never --line-numbers'\'' _ {}'
+  )"
+
+  editor="$(__file_nav_editor)"
+  [ -n "$file" ] && [ -e "$root/$file" ] && ${=editor} "$root/$file"
+}
 ZSH_BLOCK
-    printf '%s\n' "$END_MARKER"
-  } > "$tmp"
-
-  if ! cmp -s "$tmp" "$zshrc"; then
-    cp "$zshrc" "${zshrc}.bak.$(date +%Y%m%d%H%M%S)"
-    mv "$tmp" "$zshrc"
-    log "Updated $zshrc"
-  else
-    rm -f "$tmp"
-    log "$zshrc is already up to date."
-  fi
-
-  rm -f "$raw" "$base"
 }
 
 write_nvim_config() {
@@ -206,6 +239,86 @@ NVIM_CONFIG
   log "Created $init_lua"
 }
 
+write_lazygit_config() {
+  local config_dir="${LAZYGIT_CONFIG_DIR:-$HOME/.config/lazygit}"
+  local config_file="$config_dir/config.yml"
+
+  mkdir -p "$config_dir"
+
+  if [ ! -f "$config_file" ]; then
+    cat > "$config_file" <<'LAZYGIT_CONFIG'
+gui:
+  showIcons: true
+
+git:
+  paging:
+    colorArg: always
+    pager: delta --dark --paging=never --line-numbers
+LAZYGIT_CONFIG
+    log "Created $config_file"
+    return
+  fi
+
+  if grep -Fq "pager: delta --dark --paging=never" "$config_file"; then
+    log "$config_file already uses delta."
+  else
+    log "$config_file already exists; leaving it unchanged. Add git.paging.pager: delta --dark --paging=never --line-numbers manually if desired."
+  fi
+}
+
+install_yazi_plugins() {
+  local package_file="${YAZI_CONFIG_DIR:-$HOME/.config/yazi}/package.toml"
+
+  if ! command -v ya >/dev/null 2>&1; then
+    log "ya is unavailable; skipping Yazi plugins."
+    return
+  fi
+
+  if [ -f "$package_file" ] &&
+    grep -Fq 'use = "yazi-rs/plugins:git"' "$package_file" &&
+    grep -Fq 'use = "yazi-rs/plugins:vcs-files"' "$package_file"; then
+    log "Yazi Git plugins are already listed in $package_file."
+    return
+  fi
+
+  log "Installing Yazi Git plugins."
+  env -u GITHUB_TOKEN -u GH_TOKEN ya pkg add yazi-rs/plugins:git yazi-rs/plugins:vcs-files
+}
+
+write_yazi_config() {
+  local config_dir="${YAZI_CONFIG_DIR:-$HOME/.config/yazi}"
+
+  write_managed_block "$config_dir/init.lua" "$LUA_START_MARKER" "$LUA_END_MARKER" <<'YAZI_INIT'
+require("git"):setup {
+	order = 1500,
+}
+YAZI_INIT
+
+  write_managed_block "$config_dir/yazi.toml" "$START_MARKER" "$END_MARKER" <<'YAZI_TOML'
+[[plugin.prepend_fetchers]]
+url   = "*"
+run   = "git"
+group = "git"
+
+[[plugin.prepend_fetchers]]
+url   = "*/"
+run   = "git"
+group = "git"
+YAZI_TOML
+
+  write_managed_block "$config_dir/keymap.toml" "$START_MARKER" "$END_MARKER" <<'YAZI_KEYMAP'
+[[mgr.prepend_keymap]]
+on   = [ "g", "c" ]
+run  = "plugin vcs-files"
+desc = "Show Git file changes"
+
+[[mgr.prepend_keymap]]
+on   = [ "g", "l" ]
+run  = "shell --block -- lazygit"
+desc = "Open lazygit"
+YAZI_KEYMAP
+}
+
 print_summary() {
   cat <<'SUMMARY'
 
@@ -213,6 +326,14 @@ Installed commands:
   y      Open Yazi and cd to the directory where you exit.
   fp     Pick a file with fzf, preview it with bat, and open it in Neovim.
   rgp    Search file contents with ripgrep, preview with bat, and open at the matched line.
+  lazygit
+         Open the main Git TUI.
+  diffnav
+         Pick a changed Git file, preview only its diff with delta, and open it in Neovim.
+
+Yazi Git shortcuts:
+  g c    Show changed files through vcs-files.yazi.
+  g l    Open lazygit from Yazi.
 
 Restart your terminal or run:
   source ~/.zshrc
@@ -226,6 +347,9 @@ main() {
   install_formulae
   write_zsh_block
   write_nvim_config
+  write_lazygit_config
+  install_yazi_plugins
+  write_yazi_config
   print_summary
 }
 
